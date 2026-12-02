@@ -97,7 +97,12 @@ extern intptr_t omrthread_debug_syscall(const char *func, intptr_t retval);
 intptr_t omrthread_spinlock_acquire(omrthread_t self, omrthread_monitor_t monitor);
 intptr_t omrthread_spinlock_acquire_no_spin(omrthread_t self, omrthread_monitor_t monitor);
 uintptr_t omrthread_spinlock_swapState(omrthread_monitor_t monitor, uintptr_t newState);
-intptr_t omrthread_park_spin(omrthread_t self, int64_t millis, intptr_t nanos, uintptr_t *sleepedDuration);
+intptr_t omrthread_park_spin(omrthread_t self, int64_t millis, intptr_t nanos, uintptr_t *sleepedDuration, uintptr_t sleepTimeOverride);
+uint64_t omrthread_park_now_ns(void);
+uintptr_t omrthread_park_adapt_sleep_time(omrthread_library_t lib, uintptr_t depth);
+void omrthread_park_adapt_record(omrthread_library_t lib, intptr_t rc, intptr_t spinRc, BOOLEAN blocked, BOOLEAN timed,
+		uintptr_t sleepTimeUsed, uint64_t startNs, uint64_t endNs, uint64_t unparkNs, uintptr_t depth);
+void omrthread_park_adapt_count_unpark(omrthread_library_t lib, BOOLEAN notified);
 intptr_t omrthread_park_check_flags(omrthread_t thread);
 
 #if defined(OMR_THR_MCS_LOCKS)

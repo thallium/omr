@@ -22,6 +22,18 @@
 
 #include "AtomicSupport.hpp"
 
+#if !defined(OMR_OS_WINDOWS)
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(LINUX)
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sched.h>
+#endif /* defined(LINUX) */
+#endif /* !defined(OMR_OS_WINDOWS) */
+
 extern "C" {
 
 #include "thrtypes.h"
@@ -517,6 +529,8 @@ omrthread_park_check_flags(omrthread_t thread)
 }
 
 #if defined(OMR_THR_YIELD_ALG)
+static void parkAdaptOversleep(omrthread_library_t lib, uintptr_t requestedUs, uint64_t elapsedNs);
+
 /**
  * Helper function to be called by omrthread_park to spin or sleep the current thread before waiting
  * on the condition variable.
@@ -526,6 +540,7 @@ omrthread_park_check_flags(omrthread_t thread)
  * @param[in] nanos nanos argument of the calling omrthread_park
  * @param[out] sleptDuration the elapsed time of sleep when sleep count is exhausted or the thread
  * is unparked
+ * @param[in] sleepTimeOverride sleep time in usecs to use instead of lib->parkSleepTime if non-zero
  *
  * @return 0 if the thread hasn't been unparked or timed out after spinning or sleeping
  * J9THREAD_INTERRUPTED if the thread was interrupted while parked<br>
@@ -535,7 +550,7 @@ omrthread_park_check_flags(omrthread_t thread)
  * use and should not be returned by omrthread_park
  */
 intptr_t
-omrthread_park_spin(omrthread_t self, int64_t millis, intptr_t nanos, uintptr_t *sleptDuration)
+omrthread_park_spin(omrthread_t self, int64_t millis, intptr_t nanos, uintptr_t *sleptDuration, uintptr_t sleepTimeOverride)
 {
 	omrthread_library_t lib = self->library;
 	intptr_t rc = 0;
@@ -543,10 +558,21 @@ omrthread_park_spin(omrthread_t self, int64_t millis, intptr_t nanos, uintptr_t 
 
 	if ((OMRTHREAD_PARK_POLICY_NONE != parkPolicy)) {
 		uintptr_t count = 0;
-		uintptr_t parkSleepTime = lib->parkSleepTime;
+		uintptr_t parkSleepTime = (0 != sleepTimeOverride) ? sleepTimeOverride : lib->parkSleepTime;
 		uintptr_t parkSleepMultiplier = lib->parkSleepMultiplier;
 		uintptr_t timeout = (millis * 1000) + (nanos / 1000);
 		intptr_t totalSleepTime = 0;
+
+#if defined(LINUX)
+		/* experiment: P7 != 0 sets the timer slack (ns) of parking threads so usleep() overshoots less */
+		if (0 != lib->parkAdaptP[7]) {
+			static __thread uintptr_t slackApplied = 0;
+			if (slackApplied != lib->parkAdaptP[7]) {
+				prctl(PR_SET_TIMERSLACK, (unsigned long)lib->parkAdaptP[7], 0, 0, 0);
+				slackApplied = lib->parkAdaptP[7];
+			}
+		}
+#endif /* defined(LINUX) */
 
 		if (OMRTHREAD_PARK_POLICY_SPIN == parkPolicy) {
 			/* For now, spin is only supported if no timeout is specified. */
@@ -565,7 +591,13 @@ omrthread_park_spin(omrthread_t self, int64_t millis, intptr_t nanos, uintptr_t 
 			if (OMRTHREAD_PARK_POLICY_SLEEP == parkPolicy) {
 				useconds_t sleepTime = OMR_MIN(((i * parkSleepMultiplier) + 1) * parkSleepTime, 999999);
 				totalSleepTime += sleepTime;
-				usleep(sleepTime);
+				if ((0 != lib->parkAdaptMode) || (0 != lib->parkAdaptDebug)) {
+					uint64_t sleepStartNs = omrthread_park_now_ns();
+					usleep(sleepTime);
+					parkAdaptOversleep(lib, sleepTime, omrthread_park_now_ns() - sleepStartNs);
+				} else {
+					usleep(sleepTime);
+				}
 			} else if (OMRTHREAD_PARK_POLICY_SPIN == parkPolicy) {
 				VM_AtomicSupport::yieldCPU();
 			}
@@ -582,6 +614,479 @@ omrthread_park_spin(omrthread_t self, int64_t millis, intptr_t nanos, uintptr_t 
 	}
 	
 	return rc;
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Experimental adaptive park sleep.
+ *
+ * lib->parkAdaptMode selects how the sleep time used by omrthread_park_spin is derived:
+ *   0 legacy: fixed parkSleepTime, gated by cpuUtilCache >= parkSleepCpuUtilThreshold
+ *   1 potential hit rate EWMA   (P2 = low permille, P3 = high permille)
+ *   2 wake-up latency EWMA, us  (P2 = low us,       P3 = high us)
+ *   3 cpu utilisation (cache), %(P2 = low %,        P3 = high %)
+ *   4 fixed parkSleepTime, never gated
+ *   5 reserved
+ *   6 number of other threads already inside park (depth), P2 = low depth, P3 = high depth (more parked -> shorter sleep)
+ *   7 hazard rate rule on the histogram of park-entry-to-unpark times: keep extending the sleep window while the
+ *     probability per us that the unpark arrives (given it has not yet) is at least 1/P8 (P8 = break-even us, default 500);
+ *     window Wstar -> sleep time T = Wstar / parkSleepCount - P9 (timer slack allowance, default 50), clamped to [P1, P0]
+ *   8 same as 7 but with a separate histogram per depth class (0, 1, 2+ other threads already parked)
+ *  10 fast process cpu util (100ms sampling, EWMA), % (P2 = low %, default 60, P3 = high %, default 90)
+ *  13 AIMD controller on the fast cpu util: T grows by P13 us per 100 ms while util >= P3 %, shrinks by 25 % while util < P2 % (P2=94, P3=97 default, P12 = T when starting from 0)
+ *  12 run queue wait of our cpus from /proc/schedstat, avg runnable-but-waiting tasks per cpu in permille (P2 = low, default 100, P3 = high, default 1000)
+ *  11 involuntary context switches per second per cpu (P2 = low, default 100, P3 = high, default 1000)
+ *   9 oversleep EWMA, us: how much longer than requested usleep() took (= scheduling delay, grows with CPU contention);
+ *     (P2 = low us, default 60, P3 = high us, default 200; P10 = EWMA shift, default 6)
+ * The sleep time is linearly interpolated between P1 (min, us) and P0 (max, us; default parkSleepTime)
+ * while the load metric moves from low to high.
+ * P12 = minimum effective sleep time in us; a computed T below it becomes 0 (no sleep).
+ * P4 = EWMA shift for hit rate (default 8), P5 = hit window in us (default P0*parkSleepCount), P6 = EWMA shift for wake latency (default 5),
+ * P7 = timer slack in ns for sleeping threads (0 = leave default).
+ * The hit rate is measured on the time between park entry and the unpark call (not the time we were away), so it does not depend on the sleep time.
+ * lib->parkAdaptDebug != 0 writes per second statistics to /tmp/parkstats.<pid>.log
+ * ------------------------------------------------------------------------------------------------ */
+
+enum {
+	PSTAT_PARKS = 0,
+	PSTAT_TIMED,
+	PSTAT_SPIN_HIT,
+	PSTAT_BLOCKED,
+	PSTAT_NOT_OK,
+	PSTAT_SLEPT,
+	PSTAT_SUM_T,
+	PSTAT_OK,
+	PSTAT_SUM_D,
+	PSTAT_POT_HIT,
+	PSTAT_WAKE_CNT,
+	PSTAT_SUM_WAKE,
+	PSTAT_UNPARK_NOTIFY,
+	PSTAT_UNPARK_FLAG,
+	PSTAT_HIST,	/* 10 buckets */
+	PSTAT_HIST_END = PSTAT_HIST + 10,
+	PSTAT_DEPTH_PARKS = PSTAT_HIST_END,	/* 8 buckets each: parks, blocked, sum of d (us), spin hits */
+	PSTAT_DEPTH_BLOCKED = PSTAT_DEPTH_PARKS + 8,
+	PSTAT_DEPTH_SUMD = PSTAT_DEPTH_BLOCKED + 8,
+	PSTAT_DEPTH_HITS = PSTAT_DEPTH_SUMD + 8,
+	PSTAT_SUM_OVER = PSTAT_DEPTH_HITS + 8,
+	PSTAT_CNT_OVER,
+	PSTAT_END
+};
+
+static const uint64_t parkHistBoundsUs[9] = { 10, 25, 50, 100, 200, 400, 800, 1600, 3200 };
+
+uint64_t
+omrthread_park_now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec;
+}
+
+static uintptr_t
+parkAdaptInterpolate(intptr_t x, intptr_t lo, intptr_t hi, uintptr_t minV, uintptr_t maxV)
+{
+	if (x <= lo) {
+		return minV;
+	}
+	if ((x >= hi) || (hi <= lo)) {
+		return maxV;
+	}
+	return minV + (uintptr_t)(((intptr_t)(maxV - minV) * (x - lo)) / (hi - lo));
+}
+
+static const uintptr_t parkAdaptBinBoundsUs[17] = { 0, 10, 20, 30, 50, 75, 100, 150, 200, 300, 400, 600, 800, 1200, 1600, 2400, 3200 };
+#define PARK_ADAPT_BINS 18
+
+static uintptr_t
+parkAdaptBin(uint64_t arriveUs)
+{
+	uintptr_t b = 0;
+	while ((b < 16) && (arriveUs >= parkAdaptBinBoundsUs[b + 1])) {
+		b++;
+	}
+	return b;
+}
+
+/* Hazard rate rule: the window is extended through bin k while P(arrival in bin k | not arrived before bin k)
+ * per us is at least 1/Tb, i.e. count_k * Tb >= survivors_k * width_k.
+ */
+static void
+parkAdaptComputeWindow(omrthread_library_t lib, uintptr_t cls)
+{
+	uintptr_t tb = (0 != lib->parkAdaptP[8]) ? lib->parkAdaptP[8] : 500;
+	uintptr_t counts[PARK_ADAPT_BINS];
+	uintptr_t survivors = 0;
+	uintptr_t window = 0;
+	int k = 0;
+
+	for (k = 0; k < PARK_ADAPT_BINS; k++) {
+		counts[k] = lib->parkAdaptHist[cls][k];
+		survivors += counts[k];
+	}
+	if (survivors < 256) {
+		lib->parkAdaptWindowUs[cls] = 0;
+		return;
+	}
+	for (k = 0; k < 17; k++) {
+		uintptr_t lo = parkAdaptBinBoundsUs[k];
+		uintptr_t hi = (k < 16) ? parkAdaptBinBoundsUs[k + 1] : 4800;
+		if ((counts[k] * tb) >= (survivors * (hi - lo))) {
+			window = hi;
+			survivors -= counts[k];
+		} else {
+			break;
+		}
+	}
+	lib->parkAdaptWindowUs[cls] = (0 != window) ? window : 1;
+}
+
+static void
+parkAdaptHistAdd(omrthread_library_t lib, uintptr_t cls, uint64_t arriveUs)
+{
+	uintptr_t n;
+	__atomic_fetch_add(&lib->parkAdaptHist[cls][parkAdaptBin(arriveUs)], 1, __ATOMIC_RELAXED);
+	n = __atomic_add_fetch(&lib->parkAdaptSamples[cls], 1, __ATOMIC_RELAXED);
+	if (0 == (n & 511)) {
+		parkAdaptComputeWindow(lib, cls);
+		if (0 == (n & 4095)) {
+			int k = 0;
+			for (k = 0; k < PARK_ADAPT_BINS; k++) {
+				lib->parkAdaptHist[cls][k] = lib->parkAdaptHist[cls][k] >> 1;
+			}
+		}
+	}
+}
+
+/* Fast load sampler: process cpu utilisation and involuntary context switch rate, refreshed every P11 ms (default 100). */
+static void
+parkAdaptSampleLoad(omrthread_library_t lib, uint64_t nowNs)
+{
+	static uintptr_t ncpu = 0;
+	static cpu_set_t cpus;
+	uint64_t last = lib->parkAdaptFastNs;
+	uint64_t intervalNs = ((0 != lib->parkAdaptP[11]) ? lib->parkAdaptP[11] : 100) * 1000000ULL;
+
+	if ((nowNs - last) < intervalNs) {
+		return;
+	}
+	if (!__sync_bool_compare_and_swap(&lib->parkAdaptFastNs, last, nowNs)) {
+		return;
+	}
+	{
+		struct timespec ts;
+		struct rusage ru;
+		uint64_t cpuNs = 0;
+		uintptr_t ivcs = 0;
+
+		if (0 == ncpu) {
+			ncpu = 1;
+			CPU_ZERO(&cpus);
+			CPU_SET(0, &cpus);
+			if (0 == sched_getaffinity(0, sizeof(cpus), &cpus)) {
+				ncpu = (uintptr_t)CPU_COUNT(&cpus);
+			}
+		}
+		clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+		cpuNs = ((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec;
+		getrusage(RUSAGE_SELF, &ru);
+		ivcs = (uintptr_t)ru.ru_nivcsw;
+		if (0 != last) {
+			uint64_t dWall = nowNs - last;
+			intptr_t util = (intptr_t)(((cpuNs - lib->parkAdaptFastCpuNs) * 1000ULL) / (dWall * ncpu));
+			intptr_t iv = (intptr_t)(((uint64_t)(ivcs - lib->parkAdaptFastIvcs) * 1000000000ULL) / (dWall * ncpu));
+			intptr_t eu = (intptr_t)lib->parkAdaptFastUtil;
+			intptr_t ei = (intptr_t)lib->parkAdaptFastIvRate;
+			eu += ((util - eu) >> 2);
+			ei += ((iv - ei) >> 2);
+			lib->parkAdaptFastUtil = (uintptr_t)eu;
+			lib->parkAdaptFastIvRate = (uintptr_t)ei;
+			if (13 == lib->parkAdaptMode) {
+				/* AIMD controller: the longest sleep that still keeps the cpus saturated.
+				 * util >= P3 (default 97 %): sleeping is free, lengthen by P13 us (default 25) up to P0 (jump from 0 to P12)
+				 * util <  P2 (default 94 %): cpus start to idle because of the sleep, cut T by 25 % (to 0 below P12) */
+				uintptr_t *p = lib->parkAdaptP;
+				intptr_t u = eu / 10;
+				uintptr_t cur = lib->parkAdaptSleepTime;
+				uintptr_t tmax = (0 != p[0]) ? p[0] : lib->parkSleepTime;
+				uintptr_t tmin = (0 != p[12]) ? p[12] : 50;
+				uintptr_t step = (0 != p[13]) ? p[13] : 25;
+				if (u >= (intptr_t)((0 != p[3]) ? p[3] : 97)) {
+					cur = (0 == cur) ? tmin : (cur + step);
+					if (cur > tmax) {
+						cur = tmax;
+					}
+				} else if (u < (intptr_t)((0 != p[2]) ? p[2] : 94)) {
+					cur = (cur * 3) / 4;
+					if (cur < tmin) {
+						cur = 0;
+					}
+				}
+				lib->parkAdaptSleepTime = cur;
+			}
+		}
+		lib->parkAdaptFastCpuNs = cpuNs;
+		lib->parkAdaptFastIvcs = ivcs;
+
+		/* run queue delay of our cpus from /proc/schedstat: "cpuN a1 .. a9", a8 = total run delay in ns */
+		{
+			FILE *f = fopen("/proc/schedstat", "r");
+			if (NULL != f) {
+				char line[512];
+				uint64_t sum = 0;
+				while (NULL != fgets(line, sizeof(line), f)) {
+					unsigned int n = 0;
+					unsigned long long a[9];
+					if ((0 == strncmp(line, "cpu", 3)) && (10 == sscanf(line, "cpu%u %llu %llu %llu %llu %llu %llu %llu %llu %llu", &n,
+							&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7], &a[8]))) {
+						if ((n < CPU_SETSIZE) && CPU_ISSET(n, &cpus)) {
+							sum += a[7];
+						}
+					}
+				}
+				fclose(f);
+				if (0 != last) {
+					uint64_t dWall = nowNs - last;
+					intptr_t rq = (intptr_t)(((sum - lib->parkAdaptFastRunDelay) * 1000ULL) / (dWall * ncpu));
+					intptr_t er = (intptr_t)lib->parkAdaptFastRq;
+					er += ((rq - er) >> 2);
+					lib->parkAdaptFastRq = (uintptr_t)er;
+				}
+				lib->parkAdaptFastRunDelay = sum;
+			}
+		}
+	}
+}
+
+uintptr_t
+omrthread_park_adapt_sleep_time(omrthread_library_t lib, uintptr_t depth)
+{
+	uintptr_t *p = lib->parkAdaptP;
+	uintptr_t tmax = (0 != p[0]) ? p[0] : lib->parkSleepTime;
+	uintptr_t tmin = p[1];
+	uintptr_t t = tmax;
+
+	if (tmin > tmax) {
+		tmin = tmax;
+	}
+	switch (lib->parkAdaptMode) {
+	case 1:
+		t = parkAdaptInterpolate((intptr_t)lib->parkAdaptEwma0, (0 != p[2]) ? p[2] : 100, (0 != p[3]) ? p[3] : 600, tmin, tmax);
+		break;
+	case 2:
+		t = parkAdaptInterpolate((intptr_t)(lib->parkAdaptEwma1 >> 4), (0 != p[2]) ? p[2] : 20, (0 != p[3]) ? p[3] : 200, tmin, tmax);
+		break;
+	case 3:
+		t = parkAdaptInterpolate((intptr_t)lib->cpuUtilCache, (0 != p[2]) ? p[2] : 50, (0 != p[3]) ? p[3] : 90, tmin, tmax);
+		break;
+	case 10:
+		t = parkAdaptInterpolate((intptr_t)(lib->parkAdaptFastUtil / 10), (0 != p[2]) ? p[2] : 60, (0 != p[3]) ? p[3] : 90, tmin, tmax);
+		break;
+	case 13:
+		t = lib->parkAdaptSleepTime;
+		break;
+	case 12:
+		t = parkAdaptInterpolate((intptr_t)lib->parkAdaptFastRq, (0 != p[2]) ? p[2] : 100, (0 != p[3]) ? p[3] : 1000, tmin, tmax);
+		break;
+	case 11:
+		t = parkAdaptInterpolate((intptr_t)lib->parkAdaptFastIvRate, (0 != p[2]) ? p[2] : 100, (0 != p[3]) ? p[3] : 1000, tmin, tmax);
+		break;
+	case 9:
+		t = parkAdaptInterpolate((intptr_t)(lib->parkAdaptEwma2 >> 4), (0 != p[2]) ? p[2] : 60, (0 != p[3]) ? p[3] : 200, tmin, tmax);
+		break;
+	case 6:
+		t = parkAdaptInterpolate(-(intptr_t)depth, -(intptr_t)((0 != p[3]) ? p[3] : 4), -(intptr_t)p[2], tmin, tmax);
+		break;
+	case 7:
+	case 8: {
+		uintptr_t cls = (7 == lib->parkAdaptMode) ? 0 : (1 + ((depth > 2) ? 2 : depth));
+		uintptr_t w = lib->parkAdaptWindowUs[cls];
+		uintptr_t count = (0 != lib->parkSleepCount) ? lib->parkSleepCount : 1;
+		uintptr_t slack = (0 != p[9]) ? p[9] : 50;
+		if (0 != w) {
+			uintptr_t per = w / count;
+			t = (per > slack) ? (per - slack) : 0;
+			if (t > tmax) {
+				t = tmax;
+			}
+			if (t < tmin) {
+				t = tmin;
+			}
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	/* P12: sleeps shorter than this are not worth it (the timer slack alone is ~50us), do not sleep at all */
+	if (t < p[12]) {
+		t = 0;
+	}
+	return t;
+}
+
+static void
+parkAdaptOversleep(omrthread_library_t lib, uintptr_t requestedUs, uint64_t elapsedNs)
+{
+	uint64_t elapsedUs = elapsedNs / 1000;
+	uintptr_t over = (elapsedUs > requestedUs) ? (uintptr_t)(elapsedUs - requestedUs) : 0;
+	uintptr_t shift = (0 != lib->parkAdaptP[10]) ? lib->parkAdaptP[10] : 6;
+	intptr_t e2 = (intptr_t)lib->parkAdaptEwma2;
+
+	e2 += ((((intptr_t)over * 16) - e2) >> shift);
+	lib->parkAdaptEwma2 = (uintptr_t)e2;
+	if (0 != lib->parkAdaptDebug) {
+		__atomic_fetch_add(&lib->parkStat[PSTAT_SUM_OVER], over, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&lib->parkStat[PSTAT_CNT_OVER], 1, __ATOMIC_RELAXED);
+	}
+}
+
+void
+omrthread_park_adapt_count_unpark(omrthread_library_t lib, BOOLEAN notified)
+{
+	__atomic_fetch_add(&lib->parkStat[notified ? PSTAT_UNPARK_NOTIFY : PSTAT_UNPARK_FLAG], 1, __ATOMIC_RELAXED);
+}
+
+static void
+parkAdaptEmitLog(omrthread_library_t lib, uint64_t nowNs)
+{
+	static FILE *logFile = NULL;
+	static uint64_t startNs = 0;
+	uintptr_t s[PSTAT_END];
+	int i = 0;
+
+	if (NULL == logFile) {
+		char name[64];
+		snprintf(name, sizeof(name), "/tmp/parkstats.%d.log", (int)getpid());
+		logFile = fopen(name, "w");
+		if (NULL == logFile) {
+			return;
+		}
+		startNs = nowNs;
+	}
+	for (i = 0; i < PSTAT_END; i++) {
+		s[i] = __atomic_exchange_n(&lib->parkStat[i], 0, __ATOMIC_RELAXED);
+	}
+	uintptr_t ok = s[PSTAT_OK] ? s[PSTAT_OK] : 1;
+	uintptr_t slept = s[PSTAT_SLEPT] ? s[PSTAT_SLEPT] : 1;
+	uintptr_t wake = s[PSTAT_WAKE_CNT] ? s[PSTAT_WAKE_CNT] : 1;
+	fprintf(logFile,
+			"t=%lu parks=%lu timed=%lu slept=%lu spinHit=%lu blocked=%lu notOk=%lu pot=%lu avgT=%lu avgD=%lu avgWake=%lu "
+			"unparkNotify=%lu unparkFlag=%lu ewmaHit=%lu ewmaWake=%lu util=%lu fu=%lu iv=%lu rq=%lu hist=",
+			(unsigned long)((nowNs - startNs) / 1000000000ULL),
+			(unsigned long)s[PSTAT_PARKS], (unsigned long)s[PSTAT_TIMED], (unsigned long)s[PSTAT_SLEPT],
+			(unsigned long)s[PSTAT_SPIN_HIT], (unsigned long)s[PSTAT_BLOCKED], (unsigned long)s[PSTAT_NOT_OK],
+			(unsigned long)s[PSTAT_POT_HIT], (unsigned long)(s[PSTAT_SUM_T] / slept), (unsigned long)(s[PSTAT_SUM_D] / ok),
+			(unsigned long)(s[PSTAT_SUM_WAKE] / wake), (unsigned long)s[PSTAT_UNPARK_NOTIFY], (unsigned long)s[PSTAT_UNPARK_FLAG],
+			(unsigned long)lib->parkAdaptEwma0, (unsigned long)(lib->parkAdaptEwma1 >> 4), (unsigned long)lib->cpuUtilCache,
+			(unsigned long)(lib->parkAdaptFastUtil / 10), (unsigned long)lib->parkAdaptFastIvRate, (unsigned long)lib->parkAdaptFastRq);
+	for (i = 0; i < 10; i++) {
+		fprintf(logFile, "%lu%s", (unsigned long)s[PSTAT_HIST + i], (9 == i) ? " dep=" : ",");
+	}
+	for (i = 0; i < 8; i++) {
+		fprintf(logFile, "%lu/%lu/%lu/%lu%s", (unsigned long)s[PSTAT_DEPTH_PARKS + i], (unsigned long)s[PSTAT_DEPTH_BLOCKED + i],
+				(unsigned long)s[PSTAT_DEPTH_SUMD + i], (unsigned long)s[PSTAT_DEPTH_HITS + i], (7 == i) ? " win=" : ",");
+	}
+	fprintf(logFile, "%lu,%lu,%lu,%lu over=%lu,%lu ah=", (unsigned long)lib->parkAdaptWindowUs[0], (unsigned long)lib->parkAdaptWindowUs[1],
+			(unsigned long)lib->parkAdaptWindowUs[2], (unsigned long)lib->parkAdaptWindowUs[3],
+			(unsigned long)(s[PSTAT_SUM_OVER] / (s[PSTAT_CNT_OVER] ? s[PSTAT_CNT_OVER] : 1)), (unsigned long)(lib->parkAdaptEwma2 >> 4));
+	for (i = 0; i < PARK_ADAPT_BINS; i++) {
+		fprintf(logFile, "%lu%s", (unsigned long)lib->parkAdaptHist[0][i], (PARK_ADAPT_BINS - 1 == i) ? "\n" : ",");
+	}
+	fflush(logFile);
+}
+
+void
+omrthread_park_adapt_record(omrthread_library_t lib, intptr_t rc, intptr_t spinRc, BOOLEAN blocked, BOOLEAN timed,
+		uintptr_t sleepTimeUsed, uint64_t startNs, uint64_t endNs, uint64_t unparkNs, uintptr_t depth)
+{
+	uintptr_t *p = lib->parkAdaptP;
+	uint64_t dNs = endNs - startNs;
+	BOOLEAN ok = (0 == rc);
+	/* time from park entry to the unpark call, independent of how long we slept/blocked (0 if unparked before park) */
+	uint64_t arriveNs = ((0 != unparkNs) && ok) ? ((unparkNs > startNs) ? (unparkNs - startNs) : 0) : dNs;
+	uintptr_t windowUs = (0 != p[5]) ? p[5] : (((0 != p[0]) ? p[0] : lib->parkSleepTime) * lib->parkSleepCount);
+
+	parkAdaptSampleLoad(lib, endNs);
+
+	if (ok && (0 != lib->parkAdaptMode) && (lib->parkAdaptMode >= 7)) {
+		parkAdaptHistAdd(lib, 0, arriveNs / 1000);
+		parkAdaptHistAdd(lib, 1 + ((depth > 2) ? 2 : depth), arriveNs / 1000);
+	} else if (ok && (0 != lib->parkAdaptDebug)) {
+		parkAdaptHistAdd(lib, 0, arriveNs / 1000);
+		parkAdaptHistAdd(lib, 1 + ((depth > 2) ? 2 : depth), arriveNs / 1000);
+	}
+
+	if (ok) {
+		BOOLEAN potHit = (arriveNs <= (windowUs * 1000ULL));
+		/* hit rate EWMA in permille */
+		uintptr_t shift = (0 != p[4]) ? p[4] : 8;
+		intptr_t e0 = (intptr_t)lib->parkAdaptEwma0;
+		e0 += (((potHit ? 1000 : 0) - e0) >> shift);
+		lib->parkAdaptEwma0 = (uintptr_t)e0;
+		if (blocked && (0 != unparkNs) && (endNs > unparkNs)) {
+			/* wake-up latency EWMA, 1/16 us units */
+			uintptr_t shift1 = (0 != p[6]) ? p[6] : 5;
+			intptr_t e1 = (intptr_t)lib->parkAdaptEwma1;
+			e1 += ((((intptr_t)((endNs - unparkNs) / 1000) * 16) - e1) >> shift1);
+			lib->parkAdaptEwma1 = (uintptr_t)e1;
+		}
+	}
+
+	if (0 != lib->parkAdaptDebug) {
+		volatile uintptr_t *st = lib->parkStat;
+		__atomic_fetch_add(&st[PSTAT_PARKS], 1, __ATOMIC_RELAXED);
+		if (timed) {
+			__atomic_fetch_add(&st[PSTAT_TIMED], 1, __ATOMIC_RELAXED);
+		}
+		if (0 != sleepTimeUsed) {
+			__atomic_fetch_add(&st[PSTAT_SLEPT], 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&st[PSTAT_SUM_T], sleepTimeUsed, __ATOMIC_RELAXED);
+		}
+		if (J9THREAD_UNPARKED == spinRc) {
+			__atomic_fetch_add(&st[PSTAT_SPIN_HIT], 1, __ATOMIC_RELAXED);
+		}
+		if (blocked) {
+			__atomic_fetch_add(&st[PSTAT_BLOCKED], 1, __ATOMIC_RELAXED);
+		}
+		if (!ok) {
+			__atomic_fetch_add(&st[PSTAT_NOT_OK], 1, __ATOMIC_RELAXED);
+		} else {
+			uint64_t dUs = arriveNs / 1000;
+			int b = 0;
+			__atomic_fetch_add(&st[PSTAT_OK], 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&st[PSTAT_SUM_D], (uintptr_t)(dNs / 1000), __ATOMIC_RELAXED);
+			if (arriveNs <= (windowUs * 1000ULL)) {
+				__atomic_fetch_add(&st[PSTAT_POT_HIT], 1, __ATOMIC_RELAXED);
+			}
+			while ((b < 9) && (dUs >= parkHistBoundsUs[b])) {
+				b++;
+			}
+			__atomic_fetch_add(&st[PSTAT_HIST + b], 1, __ATOMIC_RELAXED);
+			if (blocked && (0 != unparkNs) && (endNs > unparkNs)) {
+				__atomic_fetch_add(&st[PSTAT_WAKE_CNT], 1, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&st[PSTAT_SUM_WAKE], (uintptr_t)((endNs - unparkNs) / 1000), __ATOMIC_RELAXED);
+			}
+		}
+		{
+			uintptr_t db = (depth > 7) ? 7 : depth;
+			__atomic_fetch_add(&st[PSTAT_DEPTH_PARKS + db], 1, __ATOMIC_RELAXED);
+			if (blocked) {
+				__atomic_fetch_add(&st[PSTAT_DEPTH_BLOCKED + db], 1, __ATOMIC_RELAXED);
+			}
+			if (J9THREAD_UNPARKED == spinRc) {
+				__atomic_fetch_add(&st[PSTAT_DEPTH_HITS + db], 1, __ATOMIC_RELAXED);
+			}
+			__atomic_fetch_add(&st[PSTAT_DEPTH_SUMD + db], (uintptr_t)(dNs / 1000), __ATOMIC_RELAXED);
+		}
+		uint64_t last = lib->parkAdaptLastLogNs;
+		if ((endNs - last) >= 1000000000ULL) {
+			if (__sync_bool_compare_and_swap(&lib->parkAdaptLastLogNs, last, endNs)) {
+				if (0 != last) {
+					parkAdaptEmitLog(lib, endNs);
+				}
+			}
+		}
+	}
 }
 #endif /* defined(OMR_THR_YIELD_ALG) */
 

@@ -54,6 +54,7 @@ typedef struct J9Thread {
 #if !defined(OMR_OS_WINDOWS)
 	uintptr_t key_deletion_attempts;
 #endif /* !OMR_OS_WINDOWS */
+	uint64_t unparkNs;	/* time of the last notify issued by omrthread_unpark (park adaptation) */
 } J9Thread;
 
 /*
@@ -160,6 +161,27 @@ typedef struct J9ThreadLibrary {
 	uintptr_t cpuUtilCache;
 	uintptr_t parkSleepCpuUtilThreshold;
 	uintptr_t yieldSleepCpuUtilThreshold;
+	/* Experimental adaptive park-sleep (see omrthread_park_adapt_*). */
+	uintptr_t parkAdaptMode;
+	uintptr_t parkAdaptDebug;
+	uintptr_t parkAdaptP[16];
+	volatile uintptr_t parkAdaptSleepTime;	/* current sleep time in usecs */
+	volatile uintptr_t parkAdaptEwma0;		/* generic EWMA state, mode dependent */
+	volatile uintptr_t parkAdaptEwma1;
+	volatile uint64_t parkAdaptLastLogNs;
+	volatile uintptr_t parkAdaptHist[4][18];	/* decayed histogram of park-entry-to-unpark times: [0] all, [1..3] depth 0,1,2+ */
+	volatile uintptr_t parkAdaptSamples[4];
+	volatile uintptr_t parkAdaptWindowUs[4];	/* sleep window derived from the histogram, 0 = unknown */
+	volatile uintptr_t parkAdaptEwma2;		/* oversleep EWMA in 1/16 us */
+	volatile uint64_t parkAdaptFastNs;		/* last fast load sample time */
+	volatile uint64_t parkAdaptFastCpuNs;	/* process cpu time at last fast sample */
+	volatile uintptr_t parkAdaptFastIvcs;	/* involuntary context switches at last fast sample */
+	volatile uintptr_t parkAdaptFastUtil;	/* EWMA of process cpu util, permille of available cpus */
+	volatile uintptr_t parkAdaptFastIvRate;	/* EWMA of involuntary ctx switches per second per cpu */
+	volatile uint64_t parkAdaptFastRunDelay;	/* summed run queue delay (ns) of our cpus at last fast sample */
+	volatile uintptr_t parkAdaptFastRq;		/* EWMA of run queue wait: avg number of runnable-but-waiting tasks per cpu, permille */
+	volatile uintptr_t parkAdaptParked;		/* number of threads currently inside omrthread_park */
+	volatile uintptr_t parkStat[128];		/* debug counters, reset every log interval */
 #endif /* defined(OMR_THR_YIELD_ALG) */
 } J9ThreadLibrary;
 

@@ -693,6 +693,48 @@ init_spinParameters(omrthread_library_t lib)
 	if (init_threadParam("yieldSleepCpuUtilThreshold", &lib->yieldSleepCpuUtilThreshold)) {
 		return -1;
 	}
+
+	/* experimental adaptive park-sleep knobs: -Xthr:parkAdaptMode=, parkAdaptDebug=, parkAdaptP0=..parkAdaptP11= */
+	lib->parkAdaptMode = 0;
+	if (init_threadParam("parkAdaptMode", &lib->parkAdaptMode)) {
+		return -1;
+	}
+	lib->parkAdaptDebug = 0;
+	if (init_threadParam("parkAdaptDebug", &lib->parkAdaptDebug)) {
+		return -1;
+	}
+	{
+		static const char *const parkAdaptPNames[16] = {
+			"parkAdaptP0", "parkAdaptP1", "parkAdaptP2", "parkAdaptP3",
+			"parkAdaptP4", "parkAdaptP5", "parkAdaptP6", "parkAdaptP7",
+			"parkAdaptP8", "parkAdaptP9", "parkAdaptP10", "parkAdaptP11",
+			"parkAdaptP12", "parkAdaptP13", "parkAdaptP14", "parkAdaptP15"
+		};
+		int i;
+		for (i = 0; i < 16; i++) {
+			lib->parkAdaptP[i] = 0;
+			if (init_threadParam(parkAdaptPNames[i], &lib->parkAdaptP[i])) {
+				return -1;
+			}
+		}
+	}
+	lib->parkAdaptSleepTime = 0;
+	lib->parkAdaptEwma0 = 0;
+	lib->parkAdaptEwma1 = 0;
+	lib->parkAdaptLastLogNs = 0;
+	lib->parkAdaptParked = 0;
+	lib->parkAdaptFastNs = 0;
+	lib->parkAdaptFastCpuNs = 0;
+	lib->parkAdaptFastIvcs = 0;
+	lib->parkAdaptFastUtil = 0;
+	lib->parkAdaptFastIvRate = 0;
+	lib->parkAdaptFastRunDelay = 0;
+	lib->parkAdaptFastRq = 0;
+	lib->parkAdaptEwma2 = 0;
+	memset((void *)lib->parkAdaptHist, 0, sizeof(lib->parkAdaptHist));
+	memset((void *)lib->parkAdaptSamples, 0, sizeof(lib->parkAdaptSamples));
+	memset((void *)lib->parkAdaptWindowUs, 0, sizeof(lib->parkAdaptWindowUs));
+	memset((void *)lib->parkStat, 0, sizeof(lib->parkStat));
 #endif /* defined(OMR_THR_YIELD_ALG) */
 
 #if defined(OMR_THR_THREE_TIER_LOCKING)
@@ -1950,6 +1992,7 @@ threadCreate(omrthread_t *handle, const omrthread_attr_t *attr, uintptr_t suspen
 	thread->stacksize = tempAttr->stacksize;
 
 	memset(thread->tls, 0, sizeof(thread->tls));
+	thread->unparkNs = 0;
 
 	thread->interrupter = NULL;
 
@@ -3281,12 +3324,31 @@ omrthread_park(int64_t millis, intptr_t nanos)
 #if defined(OMR_THR_YIELD_ALG)
 	omrthread_library_t threadLibrary = self->library;
 	uintptr_t sleptDuration = 0;
+	uintptr_t adaptMode = threadLibrary->parkAdaptMode;
+	BOOLEAN adaptStats = (0 != adaptMode) || (0 != threadLibrary->parkAdaptDebug);
+	uint64_t parkStartNs = 0;
+	uint64_t parkEndNs = 0;
+	uint64_t unparkNs = 0;
+	uintptr_t sleepTimeUsed = 0;
+	intptr_t spinRc = 0;
+	BOOLEAN blocked = FALSE;
+	uintptr_t depth = 0;
 #endif /* defined(OMR_THR_YIELD_ALG) */
 	ASSERT(self);
 
 #if defined(OMR_THR_YIELD_ALG)
-	if (threadLibrary->cpuUtilCache >= threadLibrary->parkSleepCpuUtilThreshold) {
-		omrthread_park_spin(self, millis, nanos, &sleptDuration);
+	if (adaptStats) {
+		parkStartNs = omrthread_park_now_ns();
+		depth = __atomic_fetch_add(&threadLibrary->parkAdaptParked, 1, __ATOMIC_RELAXED);
+	}
+	if (0 != adaptMode) {
+		sleepTimeUsed = omrthread_park_adapt_sleep_time(threadLibrary, depth);
+		if (0 != sleepTimeUsed) {
+			spinRc = omrthread_park_spin(self, millis, nanos, &sleptDuration, sleepTimeUsed);
+		}
+	} else if (threadLibrary->cpuUtilCache >= threadLibrary->parkSleepCpuUtilThreshold) {
+		sleepTimeUsed = threadLibrary->parkSleepTime;
+		spinRc = omrthread_park_spin(self, millis, nanos, &sleptDuration, 0);
 	}
 #endif /* defined(OMR_THR_YIELD_ALG) */
 
@@ -3297,6 +3359,9 @@ omrthread_park(int64_t millis, intptr_t nanos)
 		self->flags &= ~J9THREAD_FLAG_UNPARKED;
 		rc = 0;
 	} else if (0 == rc) {
+#if defined(OMR_THR_YIELD_ALG)
+		blocked = TRUE;
+#endif /* defined(OMR_THR_YIELD_ALG) */
 		self->flags |= J9THREAD_FLAGM_PARKED_INTERRUPTIBLE;
 		if (millis || nanos) {
 			intptr_t boundedMillis = BOUNDED_I64_TO_IDATA(millis);
@@ -3339,7 +3404,23 @@ omrthread_park(int64_t millis, intptr_t nanos)
 
 	self->flags &= ~(J9THREAD_FLAGM_PARKED_INTERRUPTIBLE | J9THREAD_FLAG_TIMER_SET);
 
+#if defined(OMR_THR_YIELD_ALG)
+	if (adaptStats) {
+		parkEndNs = omrthread_park_now_ns();
+		unparkNs = self->unparkNs;
+		self->unparkNs = 0;
+	}
+#endif /* defined(OMR_THR_YIELD_ALG) */
+
 	THREAD_UNLOCK(self);
+
+#if defined(OMR_THR_YIELD_ALG)
+	if (adaptStats) {
+		__atomic_fetch_sub(&threadLibrary->parkAdaptParked, 1, __ATOMIC_RELAXED);
+		omrthread_park_adapt_record(threadLibrary, rc, spinRc, blocked, (0 != (millis | nanos)),
+				sleepTimeUsed, parkStartNs, parkEndNs, unparkNs, depth);
+	}
+#endif /* defined(OMR_THR_YIELD_ALG) */
 
 	return rc;
 }
@@ -3364,9 +3445,26 @@ omrthread_unpark(omrthread_t thread)
 
 	thread->flags |= J9THREAD_FLAG_UNPARKED;
 
+#if defined(OMR_THR_YIELD_ALG)
+	/* remember when the (first) unpark was issued, whether or not the target is blocked yet */
+	if (((0 != thread->library->parkAdaptMode) || (0 != thread->library->parkAdaptDebug)) && (0 == thread->unparkNs)) {
+		thread->unparkNs = omrthread_park_now_ns();
+	}
+#endif /* defined(OMR_THR_YIELD_ALG) */
+
 	if (thread->flags & J9THREAD_FLAG_PARKED) {
+#if defined(OMR_THR_YIELD_ALG)
+		if (0 != thread->library->parkAdaptDebug) {
+			omrthread_park_adapt_count_unpark(thread->library, TRUE);
+		}
+#endif /* defined(OMR_THR_YIELD_ALG) */
 		NOTIFY_WRAPPER(thread);
 	}
+#if defined(OMR_THR_YIELD_ALG)
+	else if (0 != thread->library->parkAdaptDebug) {
+		omrthread_park_adapt_count_unpark(thread->library, FALSE);
+	}
+#endif /* defined(OMR_THR_YIELD_ALG) */
 
 	THREAD_UNLOCK(thread);
 }
