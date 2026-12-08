@@ -189,6 +189,26 @@ omrthread_t global_lock_owner = UNOWNED;
 	} while (0)
 #endif /* defined(OMR_OS_WINDOWS) || !defined(OMR_NOTIFY_POLICY_CONTROL) */
 
+#if defined(OMR_THR_YIELD_ALG)
+/**
+ * Get the current value of the monotonic clock, used to time the pre-wait spin/sleep.
+ *
+ * @return the time in nanoseconds, or 0 if the clock is not available
+ */
+static int64_t
+nano_time(void)
+{
+	int64_t nanos = 0;
+	struct timespec ts;
+
+	if (0 == clock_gettime(CLOCK_MONOTONIC, &ts)) {
+		nanos = ((int64_t)ts.tv_sec * SEC_TO_NANO_CONVERSION_CONSTANT) + (int64_t)ts.tv_nsec;
+	}
+
+	return nanos;
+}
+#endif /* defined(OMR_THR_YIELD_ALG) */
+
 /*
  * Thread Library
  */
@@ -3311,6 +3331,8 @@ omrthread_park(int64_t millis, intptr_t nanos)
 #if defined(OMR_THR_YIELD_ALG)
 	omrthread_library_t threadLibrary = self->library;
 	uintptr_t sleptDuration = 0;
+	intptr_t spinRC = 0;
+	int64_t startTime = nano_time();
 #endif /* defined(OMR_THR_YIELD_ALG) */
 	ASSERT(self);
 
@@ -3322,6 +3344,10 @@ omrthread_park(int64_t millis, intptr_t nanos)
 
 	THREAD_LOCK(self, CALLER_PARK);
 	rc = omrthread_park_check_flags(self);
+#if defined(OMR_THR_YIELD_ALG)
+	/* Non-zero if the thread was unparked or interrupted during the spin or sleep. */
+	spinRC = rc;
+#endif /* defined(OMR_THR_YIELD_ALG) */
 
 	if (J9THREAD_UNPARKED == rc) {
 		self->flags &= ~J9THREAD_FLAG_UNPARKED;
@@ -3370,6 +3396,9 @@ omrthread_park(int64_t millis, intptr_t nanos)
 	self->flags &= ~(J9THREAD_FLAGM_PARKED_INTERRUPTIBLE | J9THREAD_FLAG_TIMER_SET);
 
 	THREAD_UNLOCK(self);
+#if defined(OMR_THR_YIELD_ALG)
+	Trc_THR_object_park_sleep(startTime, nano_time(), millis, nanos, threadLibrary->cpuUtilCache, spinRC);
+#endif /* defined(OMR_THR_YIELD_ALG) */
 
 	return rc;
 }
@@ -4658,6 +4687,8 @@ monitor_wait_original(omrthread_t self, omrthread_monitor_t monitor,
 	uintptr_t sleptDuration = 0;
 	intptr_t spinRC = 0;
 	uintptr_t waitDone = 0;
+	int64_t startTime = nano_time();
+	int64_t notifiedTime = 0;
 #endif /* defined(OMR_THR_YIELD_ALG) */
 
 	ASSERT(monitor);
@@ -4845,6 +4876,10 @@ monitor_wait_original(omrthread_t self, omrthread_monitor_t monitor,
 		}
 	}
 
+#if defined(OMR_THR_YIELD_ALG)
+	notifiedTime = nano_time();
+#endif /* defined(OMR_THR_YIELD_ALG) */
+
 	/* DONE WAITING AT THIS POINT */
 
 #ifndef OMR_THR_THREE_TIER_LOCKING
@@ -4931,6 +4966,9 @@ monitor_wait_original(omrthread_t self, omrthread_monitor_t monitor,
 	ASSERT(!(monitor->flags & J9THREAD_FLAG_NOTIFIED));
 	ASSERT(!(monitor->flags & J9THREAD_FLAG_INTERRUPTABLE));
 	ASSERT(NULL == self->next);
+#if defined(OMR_THR_YIELD_ALG)
+	Trc_THR_object_wait_sleep(startTime, notifiedTime, nano_time(), millis, nanos, spinRC, threadLibrary->cpuUtilCache);
+#endif /* defined(OMR_THR_YIELD_ALG) */
 
 	if (priorityinterrupted) {
 		return J9THREAD_PRIORITY_INTERRUPTED;
