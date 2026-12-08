@@ -583,6 +583,98 @@ omrthread_park_spin(omrthread_t self, int64_t millis, intptr_t nanos, uintptr_t 
 	
 	return rc;
 }
+
+/**
+ * Helper function to be called by monitor_wait_original or monitor_wait_three_tier to spin or sleep
+ * the current thread before waiting on the condition variable.
+ *
+ * The caller must hold the monitor lock (MONITOR_LOCK) and must not hold the thread lock. The monitor
+ * lock is released while the thread spins or sleeps, and it is held again when this function returns.
+ * The thread flags are only polled here, it is up to the caller to check why the thread stopped
+ * spinning or sleeping.
+ *
+ * @param[in] self the current omrthread_t
+ * @param[in] millis millis argument of the calling monitor_wait
+ * @param[in] nanos nanos argument of the calling monitor_wait
+ * @param[in] intrMask the interrupt flags that end the wait
+ * @param[in] monitor the monitor that the thread is waiting on
+ * @param[out] sleptDuration the elapsed time of sleep in microseconds. It never exceeds the timeout,
+ * if one is specified.
+ *
+ * @return J9THREAD_TIMED_OUT if the timeout expired, otherwise 0. The thread might have been notified
+ * or interrupted regardless of the return value.
+ */
+intptr_t
+omrthread_wait_spin(omrthread_t self, int64_t millis, intptr_t nanos, uintptr_t intrMask, omrthread_monitor_t monitor, uintptr_t *sleptDuration)
+{
+	omrthread_library_t lib = self->library;
+	intptr_t rc = 0;
+	uintptr_t waitPolicy = lib->waitPolicy;
+
+	if (OMRTHREAD_WAIT_POLICY_NONE != waitPolicy) {
+		uintptr_t count = 0;
+		uintptr_t waitSleepTime = lib->waitSleepTime;
+		uintptr_t waitSleepMultiplier = lib->waitSleepMultiplier;
+		bool timed = (0 != millis) || (0 != nanos);
+		/* Cap millis to avoid overflowing the timeout in microseconds. */
+		uint64_t timeout = ((uint64_t)OMR_MIN(millis, (int64_t)1 << 50) * 1000) + (nanos / 1000);
+		uint64_t totalSleepTime = 0;
+		uintptr_t wakeMask = intrMask | J9THREAD_FLAG_NOTIFIED;
+
+		if (OMRTHREAD_WAIT_POLICY_SPIN == waitPolicy) {
+			/* For now, spin is only supported if no timeout is specified. */
+			if (!timed) {
+				count = lib->waitSpinCount;
+			}
+		} else if (OMRTHREAD_WAIT_POLICY_SLEEP == waitPolicy) {
+			if (!timed || (0 != timeout)) {
+				count = lib->waitSleepCount;
+			}
+			/* Otherwise the timeout is less than the 1us resolution of the sleep. Leave it to the caller. */
+		}
+
+		if (0 != count) {
+			MONITOR_UNLOCK(monitor);
+
+			for (uintptr_t i = 0; i < count; i++) {
+				/* The flags are updated by other threads. Make sure they are read every time. */
+				if (OMR_ARE_ANY_BITS_SET(*(volatile uintptr_t *)&self->flags, wakeMask)) {
+					break;
+				}
+
+				if (OMRTHREAD_WAIT_POLICY_SLEEP == waitPolicy) {
+					useconds_t sleepTime = OMR_MIN(((i * waitSleepMultiplier) + 1) * waitSleepTime, 999999);
+					if (timed) {
+						/* Do not sleep past the timeout. */
+						sleepTime = (useconds_t)OMR_MIN((uint64_t)sleepTime, timeout - totalSleepTime);
+					}
+					totalSleepTime += sleepTime;
+					usleep(sleepTime);
+				} else if (OMRTHREAD_WAIT_POLICY_SPIN == waitPolicy) {
+					VM_AtomicSupport::yieldCPU();
+				}
+
+				if (timed && (totalSleepTime >= timeout)) {
+					/* The timeout is only fully consumed if it has no sub-microsecond remainder.
+					 * Otherwise, the caller waits for the remaining nanoseconds.
+					 */
+					if (0 == (nanos % 1000)) {
+						rc = J9THREAD_TIMED_OUT;
+					}
+					break;
+				}
+			}
+
+			MONITOR_LOCK(monitor, CALLER_MONITOR_WAIT);
+		}
+
+		if (NULL != sleptDuration) {
+			*sleptDuration = (uintptr_t)totalSleepTime;
+		}
+	}
+
+	return rc;
+}
 #endif /* defined(OMR_THR_YIELD_ALG) */
 
 }
