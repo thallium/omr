@@ -245,6 +245,8 @@ extern pthread_condattr_t *defaultCondAttr;
 		} else { \
 			sched_yield(); \
 		} \
+	} else if (thread->library->yieldAlgorithm ==  J9THREAD_LIB_YIELD_ALGORITHM_ADAPTIVE_USLEEP){ \
+		omrthread_yield_adapt(threadLibrary, sequentialYields); \
 	} else { \
 		sched_yield();\
 	}\

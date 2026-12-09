@@ -160,6 +160,19 @@ typedef struct J9ThreadLibrary {
 	uintptr_t cpuUtilCache;
 	uintptr_t parkSleepCpuUtilThreshold;
 	uintptr_t yieldSleepCpuUtilThreshold;
+	/* Experimental adaptive monitor-enter yield sleep (yieldAlgorithm=5, see omrthread_yield_adapt). */
+	uintptr_t yieldAdaptMode;
+	uintptr_t yieldAdaptDebug;
+	uintptr_t yieldAdaptP[16];
+	volatile uintptr_t yieldAdaptSleepTime;		/* current sleep time of a yield in usecs, 0 = sched_yield() */
+	volatile uint64_t yieldAdaptSampleNs;		/* time of the last load sample */
+	volatile uint64_t yieldAdaptCpuNs;			/* process cpu time at the last load sample */
+	volatile uintptr_t yieldAdaptUtil;			/* EWMA of process cpu util, permille of the available cpus */
+	volatile uint64_t yieldAdaptRunDelay;		/* summed run queue delay (ns) of our cpus at the last sample */
+	volatile uintptr_t yieldAdaptRq;			/* EWMA of the run queue wait, avg number of runnable-but-waiting tasks per cpu in permille */
+	volatile uintptr_t yieldAdaptAux[8];		/* mode specific controller state */
+	volatile uint64_t yieldAdaptLastLogNs;
+	volatile uintptr_t yieldStat[32];			/* debug counters, reset every log interval */
 #endif /* defined(OMR_THR_YIELD_ALG) */
 } J9ThreadLibrary;
 

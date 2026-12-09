@@ -693,6 +693,40 @@ init_spinParameters(omrthread_library_t lib)
 	if (init_threadParam("yieldSleepCpuUtilThreshold", &lib->yieldSleepCpuUtilThreshold)) {
 		return -1;
 	}
+
+	/* experimental adaptive monitor-enter yield sleep knobs: -Xthr:yieldAdaptMode=, yieldAdaptDebug=, yieldAdaptP0=..yieldAdaptP15= */
+	lib->yieldAdaptMode = 0;
+	if (init_threadParam("yieldAdaptMode", &lib->yieldAdaptMode)) {
+		return -1;
+	}
+	lib->yieldAdaptDebug = 0;
+	if (init_threadParam("yieldAdaptDebug", &lib->yieldAdaptDebug)) {
+		return -1;
+	}
+	{
+		static const char *const yieldAdaptPNames[16] = {
+			"yieldAdaptP0", "yieldAdaptP1", "yieldAdaptP2", "yieldAdaptP3",
+			"yieldAdaptP4", "yieldAdaptP5", "yieldAdaptP6", "yieldAdaptP7",
+			"yieldAdaptP8", "yieldAdaptP9", "yieldAdaptP10", "yieldAdaptP11",
+			"yieldAdaptP12", "yieldAdaptP13", "yieldAdaptP14", "yieldAdaptP15"
+		};
+		int i;
+		for (i = 0; i < 16; i++) {
+			lib->yieldAdaptP[i] = 0;
+			if (init_threadParam(yieldAdaptPNames[i], &lib->yieldAdaptP[i])) {
+				return -1;
+			}
+		}
+	}
+	lib->yieldAdaptSleepTime = 0;
+	lib->yieldAdaptSampleNs = 0;
+	lib->yieldAdaptCpuNs = 0;
+	lib->yieldAdaptUtil = 0;
+	lib->yieldAdaptRunDelay = 0;
+	lib->yieldAdaptRq = 0;
+	lib->yieldAdaptLastLogNs = 0;
+	memset((void *)lib->yieldAdaptAux, 0, sizeof(lib->yieldAdaptAux));
+	memset((void *)lib->yieldStat, 0, sizeof(lib->yieldStat));
 #endif /* defined(OMR_THR_YIELD_ALG) */
 
 #if defined(OMR_THR_THREE_TIER_LOCKING)

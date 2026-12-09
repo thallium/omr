@@ -20,6 +20,15 @@
  * SPDX-License-Identifier: EPL-2.0 OR Apache-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0 OR GPL-2.0-only WITH OpenJDK-assembly-exception-1.0
  *******************************************************************************/
 
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sched.h>
+#if defined(LINUX)
+#include <sys/prctl.h>
+#endif /* defined(LINUX) */
+
 #include "AtomicSupport.hpp"
 
 extern "C" {
@@ -111,7 +120,7 @@ omrthread_spinlock_acquire(omrthread_t self, omrthread_monitor_t monitor)
 			} /* end tight loop */
 		}
 #if defined(OMR_THR_YIELD_ALG)
-		omrthread_yield_new(spinCount3);
+		omrthread_yield_new(spinCount3Init - spinCount3);
 #else /* OMR_THR_YIELD_ALG */
 		omrthread_yield();
 #endif /* OMR_THR_YIELD_ALG */
@@ -296,7 +305,7 @@ omrthread_mcs_lock(omrthread_t self, omrthread_monitor_t monitor, omrthread_mcs_
 				} /* End tight loop. */
 			}
 #if defined(OMR_THR_YIELD_ALG)
-			omrthread_yield_new(spinCount3);
+			omrthread_yield_new(spinCount3Init - spinCount3);
 #else /* OMR_THR_YIELD_ALG */
 			omrthread_yield();
 #endif /* OMR_THR_YIELD_ALG */
@@ -582,6 +591,412 @@ omrthread_park_spin(omrthread_t self, int64_t millis, intptr_t nanos, uintptr_t 
 	}
 	
 	return rc;
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Experimental adaptive monitor-enter yield (-Xthr:yieldAlgorithm=5).
+ *
+ * omrthread_yield_new() is called by every monitor-enter spin loop after its spinCount2 iterations.
+ * The legacy algorithms either sched_yield() or usleep(yieldUsleepMultiplier) (algorithm 4: only above a
+ * cached cpu util threshold). Algorithm 5 sleeps for lib->yieldAdaptSleepTime microseconds, 0 = sched_yield().
+ * yieldAdaptMode selects how that time is derived:
+ *   0 static: yieldUsleepMultiplier
+ *   1 AIMD on the fast process cpu util (100 ms samples, EWMA): the longest sleep that keeps the cpus saturated.
+ *     util >= P3 % (98): T += P13 us (25), up to P0 (500); starts at P12 (60) when T was 0
+ *     util <  P2 % (96): T = T * P14 / 100 (75), below P12 -> P10 (floor, default 0 = sched_yield)
+ *   2 proportional on the run queue wait of our cpus (/proc/schedstat run_delay, permille = avg number of runnable-but-waiting
+ *     tasks per cpu): T = P0 * (rq - P2) / (P3 - P2), clamped to [0, P0] (P2 = 300, P3 = 1500, P0 = 500), below P12 -> 0
+ *   3 proportional-integral on util: every sample T += P13 * (util% - P3) us (P13 = 10, P3 = 98), clamped to [-P12, P0], T < P12 -> sched_yield
+ *   4 hill climbing on goodput: the rate of read+write syscalls of the process (/proc/self/io syscr+syscw, proportional to the
+ *     request rate of a network backend) is measured per epoch (P11 ms, default 400). The sleep time is a level of the ladder
+ *     {0, 50, 100, 200, 300, 500, 800} us (capped by P0). Cycle = P14 (3) epochs at the current level, then one probe epoch at the
+ *     neighbouring level (direction alternates after a rejected probe). Probe up is accepted when its rate beats the mean of the
+ *     last two base epochs by more than P2 % (5); probe down is accepted unless it is worse by more than P3 % (3).
+ *   5 mode 4 plus a cpu util gate: while the smoothed process util is below P4 % (90) the level is forced to 0 (sched_yield)
+ * P9 = timer slack of the sleeping threads in us (0 = kernel default)
+ * P11 = sampling interval in ms (100)
+ * yieldAdaptDebug != 0 writes one line per second to /tmp/yieldstats.<pid>.log
+ * ------------------------------------------------------------------------------------------------ */
+
+enum {
+	YSTAT_YIELDS = 0,
+	YSTAT_SLEEPS,
+	YSTAT_SUM_T,
+	YSTAT_SUM_SLEPT_NS,
+	YSTAT_SCHED,
+	YSTAT_SUM_SCHED_NS,
+	YSTAT_SCHED_FAST,
+	YSTAT_END
+};
+
+#if defined(LINUX)
+
+static uint64_t
+yieldAdaptNowNs(clockid_t clock)
+{
+	struct timespec ts;
+	clock_gettime(clock, &ts);
+	return ((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec;
+}
+
+static void
+yieldAdaptEmitLog(omrthread_library_t lib, uint64_t nowNs, uintptr_t ncpu)
+{
+	static FILE *logFile = NULL;
+	static uint64_t startNs = 0;
+	uintptr_t s[YSTAT_END];
+	int i = 0;
+
+	if (NULL == logFile) {
+		char name[64];
+		snprintf(name, sizeof(name), "/tmp/yieldstats.%d.log", (int)getpid());
+		logFile = fopen(name, "w");
+		if (NULL == logFile) {
+			return;
+		}
+		startNs = nowNs;
+	}
+	for (i = 0; i < YSTAT_END; i++) {
+		s[i] = __atomic_exchange_n(&lib->yieldStat[i], 0, __ATOMIC_RELAXED);
+	}
+	uintptr_t sleeps = s[YSTAT_SLEEPS] ? s[YSTAT_SLEEPS] : 1;
+	uintptr_t sched = s[YSTAT_SCHED] ? s[YSTAT_SCHED] : 1;
+	fprintf(logFile, "ts=%lu t=%lu yields=%lu sleeps=%lu avgT=%lu avgSlept=%lu sched=%lu avgSchedNs=%lu schedFast=%lu T=%lu fu=%lu rq=%lu ncpu=%lu J=%lu lvl=%lu\n",
+			(unsigned long)time(NULL), (unsigned long)((nowNs - startNs) / 1000000000ULL),
+			(unsigned long)s[YSTAT_YIELDS], (unsigned long)s[YSTAT_SLEEPS],
+			(unsigned long)(s[YSTAT_SUM_T] / sleeps), (unsigned long)(s[YSTAT_SUM_SLEPT_NS] / 1000 / sleeps),
+			(unsigned long)s[YSTAT_SCHED], (unsigned long)(s[YSTAT_SUM_SCHED_NS] / sched), (unsigned long)s[YSTAT_SCHED_FAST],
+			(unsigned long)lib->yieldAdaptSleepTime, (unsigned long)(lib->yieldAdaptUtil / 10), (unsigned long)lib->yieldAdaptRq,
+			(unsigned long)ncpu, (unsigned long)lib->yieldAdaptAux[3], (unsigned long)lib->yieldAdaptAux[0]);
+	fflush(logFile);
+}
+
+static uint64_t
+yieldAdaptReadSyscalls(void)
+{
+	uint64_t sum = 0;
+	FILE *f = fopen("/proc/self/io", "r");
+
+	if (NULL != f) {
+		char line[128];
+		unsigned long long v = 0;
+		while (NULL != fgets(line, sizeof(line), f)) {
+			if ((1 == sscanf(line, "syscr: %llu", &v)) || (1 == sscanf(line, "syscw: %llu", &v))) {
+				sum += v;
+			}
+		}
+		fclose(f);
+	}
+	return sum;
+}
+
+#define YIELD_ADAPT_LEVELS 7
+static const uintptr_t yieldAdaptLadder[YIELD_ADAPT_LEVELS] = { 0, 50, 100, 200, 300, 500, 800 };
+
+/* Mode 4 state machine, one call per finished epoch. Aux: 0 level, 1 phase (epoch currently running), 2 dir (1 = up),
+ * 3 last rate, 4/5 last two base epoch rates, 6 previous syscall count. */
+static void
+yieldAdaptHillClimb(omrthread_library_t lib, uint64_t dWall, uint64_t intervalNs)
+{
+	uintptr_t *p = lib->yieldAdaptP;
+	uint64_t io = yieldAdaptReadSyscalls();
+	uint64_t prevIo = lib->yieldAdaptAux[6];
+	uintptr_t base = (0 != p[14]) ? p[14] : 3;
+	uintptr_t gate = (0 != p[4]) ? p[4] : ((5 == lib->yieldAdaptMode) ? 90 : 0);
+	uintptr_t marginUp = (0 != p[2]) ? p[2] : 5;
+	uintptr_t marginDown = (0 != p[3]) ? p[3] : 3;
+	uintptr_t maxLevel = YIELD_ADAPT_LEVELS - 1;
+	uintptr_t level = lib->yieldAdaptAux[0];
+	uintptr_t phase = lib->yieldAdaptAux[1];
+	uintptr_t dir = lib->yieldAdaptAux[2];
+	uint64_t rate = 0;
+	uintptr_t probeLevel = level;
+	uintptr_t next = 0;
+
+	lib->yieldAdaptAux[6] = (uintptr_t)io;
+	if ((uintptr_t)(lib->yieldAdaptUtil / 10) < gate) {
+		/* the cpus are not busy: a sleeping yield can only add latency, stay at sched_yield and restart the cycle */
+		lib->yieldAdaptAux[0] = 0;
+		lib->yieldAdaptAux[1] = 0;
+		lib->yieldAdaptAux[2] = 1;
+		lib->yieldAdaptSleepTime = 0;
+		return;
+	}
+	if ((0 == prevIo) || (dWall > (3 * intervalNs))) {
+		/* first epoch or a long gap: restart the cycle */
+		lib->yieldAdaptAux[1] = 0;
+		lib->yieldAdaptSleepTime = yieldAdaptLadder[level];
+		return;
+	}
+	rate = ((uint64_t)(io - prevIo) * 1000000000ULL) / dWall;
+	lib->yieldAdaptAux[3] = (uintptr_t)rate;
+	if ((0 != p[0]) && (p[0] >= yieldAdaptLadder[1])) {
+		while ((maxLevel > 0) && (yieldAdaptLadder[maxLevel] > p[0])) {
+			maxLevel -= 1;
+		}
+	}
+	if (phase < base) {
+		/* a base epoch finished */
+		lib->yieldAdaptAux[4] = lib->yieldAdaptAux[5];
+		lib->yieldAdaptAux[5] = (uintptr_t)rate;
+		phase += 1;
+	} else {
+		/* the probe epoch finished */
+		uintptr_t ref = (lib->yieldAdaptAux[4] + lib->yieldAdaptAux[5]) / 2;
+		uintptr_t pl = (0 != dir) ? (level + 1) : (level - 1);
+		bool accept = false;
+
+		if ((0 != dir) ? (level >= maxLevel) : (0 == level)) {
+			/* no neighbour in that direction, turn around */
+			dir = !dir;
+		} else {
+			if (0 != dir) {
+				accept = (rate * 100) > ((uint64_t)ref * (100 + marginUp));
+			} else {
+				accept = (rate * 100) >= ((uint64_t)ref * (100 - marginDown));
+			}
+			if (accept) {
+				level = pl;
+				/* the probe epoch already ran at the new level: it counts as the first base epoch */
+				lib->yieldAdaptAux[4] = (uintptr_t)rate;
+				lib->yieldAdaptAux[5] = (uintptr_t)rate;
+				phase = base - 1;
+			} else {
+				dir = !dir;
+				phase = 0;
+			}
+		}
+		if (!accept) {
+			phase = 0;
+		}
+	}
+	/* level for the epoch that starts now */
+	next = level;
+	if (phase >= base) {
+		if (0 != dir) {
+			next = (level < maxLevel) ? (level + 1) : level;
+		} else {
+			next = (level > 0) ? (level - 1) : level;
+		}
+	}
+	probeLevel = next;
+	lib->yieldAdaptAux[0] = level;
+	lib->yieldAdaptAux[1] = phase;
+	lib->yieldAdaptAux[2] = dir;
+	lib->yieldAdaptSleepTime = yieldAdaptLadder[probeLevel];
+}
+
+/* Load sampler, run by whichever thread yields first after the interval has elapsed. */
+static void
+yieldAdaptSample(omrthread_library_t lib, uint64_t nowNs)
+{
+	static uintptr_t ncpu = 0;
+	static cpu_set_t cpus;
+	uint64_t last = lib->yieldAdaptSampleNs;
+	uint64_t intervalNs = ((0 != lib->yieldAdaptP[11]) ? lib->yieldAdaptP[11] : (((4 == lib->yieldAdaptMode) || (5 == lib->yieldAdaptMode)) ? 400 : 100)) * 1000000ULL;
+
+	if ((nowNs - last) < intervalNs) {
+		return;
+	}
+	if (!__sync_bool_compare_and_swap(&lib->yieldAdaptSampleNs, last, nowNs)) {
+		return;
+	}
+	if (0 == ncpu) {
+		uintptr_t n = 1;
+		CPU_ZERO(&cpus);
+		CPU_SET(0, &cpus);
+		if (0 == sched_getaffinity(0, sizeof(cpus), &cpus)) {
+			n = (uintptr_t)CPU_COUNT(&cpus);
+		}
+		ncpu = n;
+	}
+	{
+		uint64_t cpuNs = yieldAdaptNowNs(CLOCK_PROCESS_CPUTIME_ID);
+		if (0 != last) {
+			uint64_t dWall = nowNs - last;
+			intptr_t util = (intptr_t)(((cpuNs - lib->yieldAdaptCpuNs) * 1000ULL) / (dWall * ncpu));
+			intptr_t eu = (intptr_t)lib->yieldAdaptUtil;
+			eu += ((util - eu) >> 2);
+			lib->yieldAdaptUtil = (uintptr_t)eu;
+			if ((4 == lib->yieldAdaptMode) || (5 == lib->yieldAdaptMode)) {
+				yieldAdaptHillClimb(lib, dWall, intervalNs);
+			} else if (1 == lib->yieldAdaptMode) {
+				uintptr_t *p = lib->yieldAdaptP;
+				intptr_t u = eu / 10;
+				uintptr_t cur = lib->yieldAdaptSleepTime;
+				uintptr_t tmax = (0 != p[0]) ? p[0] : 500;
+				uintptr_t tmin = (0 != p[12]) ? p[12] : 60;
+				uintptr_t step = (0 != p[13]) ? p[13] : 25;
+				uintptr_t floorT = p[10];
+				if (u >= (intptr_t)((0 != p[3]) ? p[3] : 98)) {
+					cur = (cur < tmin) ? tmin : (cur + step);
+					if (cur > tmax) {
+						cur = tmax;
+					}
+				} else if (u < (intptr_t)((0 != p[2]) ? p[2] : 96)) {
+					cur = (cur * ((0 != p[14]) ? p[14] : 75)) / 100;
+					if (cur < tmin) {
+						cur = floorT;
+					}
+				}
+				if (cur < floorT) {
+					cur = floorT;
+				}
+				lib->yieldAdaptSleepTime = cur;
+			} else if (8 == lib->yieldAdaptMode) {
+				/* manual control for experiments: the sleep time in us is read from /tmp/yieldT */
+				FILE *tf = fopen("/tmp/yieldT", "r");
+				if (NULL != tf) {
+					unsigned long v = 0;
+					if (1 == fscanf(tf, "%lu", &v)) {
+						lib->yieldAdaptSleepTime = (uintptr_t)v;
+					}
+					fclose(tf);
+				}
+			} else if (3 == lib->yieldAdaptMode) {
+				uintptr_t *p = lib->yieldAdaptP;
+				intptr_t u = eu / 10;
+				intptr_t raw = (intptr_t)lib->yieldAdaptAux[0];
+				intptr_t tmax = (0 != p[0]) ? (intptr_t)p[0] : 500;
+				intptr_t tmin = (0 != p[12]) ? (intptr_t)p[12] : 60;
+				intptr_t gain = (0 != p[13]) ? (intptr_t)p[13] : 10;
+				intptr_t target = (0 != p[3]) ? (intptr_t)p[3] : 98;
+				raw += gain * (u - target);
+				if (raw > tmax) {
+					raw = tmax;
+				} else if (raw < -tmin) {
+					raw = -tmin;
+				}
+				lib->yieldAdaptAux[0] = (uintptr_t)raw;
+				lib->yieldAdaptSleepTime = (raw >= tmin) ? (uintptr_t)raw : 0;
+			}
+		}
+		lib->yieldAdaptCpuNs = cpuNs;
+	}
+	if ((0 != lib->yieldAdaptDebug) || (2 == lib->yieldAdaptMode)) {
+		/* run queue delay of our cpus from /proc/schedstat: "cpuN a1 .. a9", a8 = total run delay in ns */
+		FILE *f = fopen("/proc/schedstat", "r");
+		if (NULL != f) {
+			char line[512];
+			uint64_t sum = 0;
+			while (NULL != fgets(line, sizeof(line), f)) {
+				unsigned int n = 0;
+				unsigned long long a[9];
+				if ((0 == strncmp(line, "cpu", 3)) && (10 == sscanf(line, "cpu%u %llu %llu %llu %llu %llu %llu %llu %llu %llu", &n,
+						&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7], &a[8]))) {
+					if ((n < CPU_SETSIZE) && CPU_ISSET(n, &cpus)) {
+						sum += a[7];
+					}
+				}
+			}
+			fclose(f);
+			if (0 != last) {
+				uint64_t dWall = nowNs - last;
+				intptr_t rq = (intptr_t)(((sum - lib->yieldAdaptRunDelay) * 1000ULL) / (dWall * ncpu));
+				intptr_t er = (intptr_t)lib->yieldAdaptRq;
+				er += ((rq - er) >> 2);
+				lib->yieldAdaptRq = (uintptr_t)er;
+				if (2 == lib->yieldAdaptMode) {
+					uintptr_t *p = lib->yieldAdaptP;
+					intptr_t lo = (0 != p[2]) ? (intptr_t)p[2] : 300;
+					intptr_t hi = (0 != p[3]) ? (intptr_t)p[3] : 1500;
+					intptr_t tmax = (0 != p[0]) ? (intptr_t)p[0] : 500;
+					intptr_t tmin = (0 != p[12]) ? (intptr_t)p[12] : 60;
+					intptr_t t = 0;
+					if (er >= hi) {
+						t = tmax;
+					} else if (er > lo) {
+						t = (tmax * (er - lo)) / (hi - lo);
+					}
+					lib->yieldAdaptSleepTime = (t >= tmin) ? (uintptr_t)t : 0;
+				}
+			}
+			lib->yieldAdaptRunDelay = sum;
+		}
+		if ((0 != lib->yieldAdaptDebug) && ((nowNs - lib->yieldAdaptLastLogNs) >= 1000000000ULL)) {
+			lib->yieldAdaptLastLogNs = nowNs;
+			yieldAdaptEmitLog(lib, nowNs, ncpu);
+		}
+	}
+}
+
+#endif /* defined(LINUX) */
+
+/* Mode 6: per-wait escalation. The number of yield rounds this thread already spent on the current monitor-enter
+ * (sequentialYields: 0 for the first yield of a spin phase) is a direct measure of how long the lock stays taken: short waits
+ * (light load) never leave the sched_yield stage, long waits (the lock owner is not running) back off exponentially. */
+static uintptr_t
+yieldAdaptBackoff(omrthread_library_t lib, uintptr_t sequentialYields)
+{
+	uintptr_t *p = lib->yieldAdaptP;
+	uintptr_t tmax = (0 != p[0]) ? p[0] : 500;
+	uintptr_t free_ = (0 != p[1]) ? p[1] : 3;
+	uintptr_t base = (0 != p[12]) ? p[12] : 50;
+	uintptr_t perDouble = (0 != p[14]) ? p[14] : 1;
+	uintptr_t consumed = sequentialYields;
+	uintptr_t shift = 0;
+	uintptr_t t = 0;
+
+	if (consumed < free_) {
+		return 0;
+	}
+	shift = (consumed - free_) / perDouble;
+	if (shift > 10) {
+		shift = 10;
+	}
+	t = base << shift;
+	return (t > tmax) ? tmax : t;
+}
+
+void
+omrthread_yield_adapt(omrthread_library_t lib, uintptr_t sequentialYields)
+{
+	uintptr_t t = lib->yieldUsleepMultiplier;
+
+#if defined(LINUX)
+	if ((0 != lib->yieldAdaptMode) || (0 != lib->yieldAdaptDebug)) {
+		yieldAdaptSample(lib, yieldAdaptNowNs(CLOCK_MONOTONIC_COARSE));
+		if (6 == lib->yieldAdaptMode) {
+			t = yieldAdaptBackoff(lib, sequentialYields);
+		} else if (0 != lib->yieldAdaptMode) {
+			t = lib->yieldAdaptSleepTime;
+		}
+	}
+	if ((0 != t) && (0 != lib->yieldAdaptP[9])) {
+		/* P9 = timer slack in us of the sleeping threads (kernel default 50 us: usleep(50) really takes ~104 us) */
+		static __thread int slackSet = 0;
+		if (0 == slackSet) {
+			prctl(PR_SET_TIMERSLACK, (unsigned long)lib->yieldAdaptP[9] * 1000UL, 0, 0, 0);
+			slackSet = 1;
+		}
+	}
+	if (0 != lib->yieldAdaptDebug) {
+		uint64_t start = yieldAdaptNowNs(CLOCK_MONOTONIC);
+		uint64_t elapsed = 0;
+		__atomic_fetch_add(&lib->yieldStat[YSTAT_YIELDS], 1, __ATOMIC_RELAXED);
+		if (0 != t) {
+			usleep((useconds_t)t);
+			elapsed = yieldAdaptNowNs(CLOCK_MONOTONIC) - start;
+			__atomic_fetch_add(&lib->yieldStat[YSTAT_SLEEPS], 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&lib->yieldStat[YSTAT_SUM_T], t, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&lib->yieldStat[YSTAT_SUM_SLEPT_NS], elapsed, __ATOMIC_RELAXED);
+		} else {
+			sched_yield();
+			elapsed = yieldAdaptNowNs(CLOCK_MONOTONIC) - start;
+			__atomic_fetch_add(&lib->yieldStat[YSTAT_SCHED], 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&lib->yieldStat[YSTAT_SUM_SCHED_NS], elapsed, __ATOMIC_RELAXED);
+			if (elapsed < 2000) {
+				__atomic_fetch_add(&lib->yieldStat[YSTAT_SCHED_FAST], 1, __ATOMIC_RELAXED);
+			}
+		}
+		return;
+	}
+#endif /* defined(LINUX) */
+	if (0 != t) {
+		usleep((useconds_t)t);
+	} else {
+		sched_yield();
+	}
 }
 #endif /* defined(OMR_THR_YIELD_ALG) */
 
